@@ -3,21 +3,23 @@ import os
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext
+import cv2
 import fitz  # PyMuPDF
+import numpy as np
 
 
-class PDFGraphicsExtractorApp:
+class PDFConnectorExtractorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Batch PDF Graphics Extractor (Raster + Vector)")
+        self.root.title("Batch PDF Connector Graphic Extractor")
         self.root.geometry("680x510")
         self.root.resizable(False, False)
 
         self.input_folder = tk.StringVar()
-        self.min_size = tk.IntVar(value=25)
-        self.vector_dpi = tk.IntVar(value=300)
-        self.skip_duplicates = tk.BooleanVar(value=True)
-        self.enable_vector = tk.BooleanVar(value=True)
+        self.render_dpi = tk.IntVar(value=300)
+        self.min_width = tk.IntVar(value=80)
+        self.min_height = tk.IntVar(value=40)
+        self.skip_omega = tk.BooleanVar(value=True)
 
         # Folder Selection
         frame_top = tk.Frame(root, padx=10, pady=10)
@@ -31,11 +33,14 @@ class PDFGraphicsExtractorApp:
         frame_opts1 = tk.Frame(root, padx=10, pady=3)
         frame_opts1.pack(fill=tk.X)
 
-        tk.Label(frame_opts1, text="Min Size (px/pt):").pack(side=tk.LEFT)
-        tk.Spinbox(frame_opts1, from_=5, to=300, textvariable=self.min_size, width=6).pack(side=tk.LEFT, padx=5)
+        tk.Label(frame_opts1, text="Render DPI:").pack(side=tk.LEFT)
+        tk.Spinbox(frame_opts1, from_=150, to=600, increment=50, textvariable=self.render_dpi, width=6).pack(side=tk.LEFT, padx=5)
 
-        tk.Label(frame_opts1, text="Vector Crop DPI:").pack(side=tk.LEFT, padx=(15, 0))
-        tk.Spinbox(frame_opts1, from_=150, to=600, increment=50, textvariable=self.vector_dpi, width=6).pack(side=tk.LEFT, padx=5)
+        tk.Label(frame_opts1, text="Min Width (px):").pack(side=tk.LEFT, padx=(12, 0))
+        tk.Spinbox(frame_opts1, from_=20, to=500, increment=10, textvariable=self.min_width, width=6).pack(side=tk.LEFT, padx=5)
+
+        tk.Label(frame_opts1, text="Min Height (px):").pack(side=tk.LEFT, padx=(12, 0))
+        tk.Spinbox(frame_opts1, from_=20, to=500, increment=10, textvariable=self.min_height, width=6).pack(side=tk.LEFT, padx=5)
 
         # Options Row 2
         frame_opts2 = tk.Frame(root, padx=10, pady=3)
@@ -43,20 +48,14 @@ class PDFGraphicsExtractorApp:
 
         tk.Checkbutton(
             frame_opts2,
-            text="Skip duplicate raster objects per PDF",
-            variable=self.skip_duplicates,
+            text="Skip small square symbols (e.g., Ω / measurement icons)",
+            variable=self.skip_omega,
         ).pack(side=tk.LEFT)
-
-        tk.Checkbutton(
-            frame_opts2,
-            text="Enable Vector-Region Cropping Fallback",
-            variable=self.enable_vector,
-        ).pack(side=tk.LEFT, padx=20)
 
         # Action Button
         self.btn_run = tk.Button(
             root,
-            text="Extract All Graphics & Generate CSV",
+            text="Extract Complete Graphics & Generate CSV",
             command=self.start_extraction,
             bg="#0078D7",
             fg="white",
@@ -90,73 +89,108 @@ class PDFGraphicsExtractorApp:
         self.btn_run.configure(state="disabled")
         threading.Thread(target=self.process_pdfs, args=(folder,), daemon=True).start()
 
-    @staticmethod
-    def _is_overlapping_any(rect, existing_rects, threshold=0.5):
-        """Prevent vector fallback from re-cropping an already extracted raster image."""
-        if rect.is_empty:
-            return True
-        rect_area = rect.get_area()
-        for r in existing_rects:
-            inter = rect & r
-            if not inter.is_empty and (inter.get_area() / rect_area) >= threshold:
-                return True
-        return False
+    def extract_page_graphics(self, page, dpi, min_w, min_h, skip_omega, pdf_out_dir, base_name, page_num):
+        """
+        Render the full page cleanly, strip text and table borders on a detection mask,
+        locate each complete connector graphic, and crop it from the untouched render.
+        """
+        scale = dpi / 72.0
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
 
-    def extract_vector_regions(self, page, min_pt, dpi, existing_raster_rects, pdf_out_dir, page_num):
-        """Cluster vector drawings (excluding long table/page borders) and crop them as PNGs."""
-        page_w, page_h = page.rect.width, page.rect.height
-        raw_drawings = page.get_drawings()
-        if not raw_drawings:
-            return 0
+        # Convert PyMuPDF Pixmap to OpenCV BGR array (untouched source for final crops)
+        img_rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+        h_img, w_img = img_bgr.shape[:2]
 
-        # Filter out long straight table borders and full-page frames
-        filtered_drawings = []
-        for d in raw_drawings:
-            r = d["rect"]
-            # Skip full-width/full-height table lines or page borders
-            if r.width > page_w * 0.65 or r.height > page_h * 0.65:
+        # Build a grayscale copy strictly for detection
+        detect_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+
+        # 1. Erase body text (font size >= 6.5 pt) on the detection mask
+        #    Tiny pin numbers inside connectors (< 6.5 pt) are left intact.
+        text_dict = page.get_text("dict")
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
                 continue
-            # Skip single long thin rules (horizontal or vertical table dividers)
-            if (r.width > 120 and r.height < 3) or (r.height > 120 and r.width < 3):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    if span.get("size", 0) >= 6.5 and span.get("text", "").strip():
+                        x0, y0, x1, y1 = span["bbox"]
+                        px0 = max(0, int(x0 * scale) - 3)
+                        py0 = max(0, int(y0 * scale) - 3)
+                        px1 = min(w_img, int(x1 * scale) + 3)
+                        py1 = min(h_img, int(y1 * scale) + 3)
+                        detect_gray[py0:py1, px0:px1] = 255
+
+        # 2. Binarize (dark ink becomes white foreground = 255)
+        _, binary = cv2.threshold(detect_gray, 240, 255, cv2.THRESH_BINARY_INV)
+
+        # 3. Remove long horizontal and vertical table borders
+        horiz_len = max(60, int(dpi * 0.55))  # ~165 px at 300 DPI
+        vert_len = max(60, int(dpi * 0.55))
+
+        horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (horiz_len, 1))
+        vert_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, vert_len))
+
+        horiz_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, horiz_kernel, iterations=1)
+        vert_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, vert_kernel, iterations=1)
+
+        # Slightly dilate detected table lines so their anti-aliased edges are cleanly removed
+        line_mask = cv2.dilate(cv2.bitwise_or(horiz_lines, vert_lines), np.ones((3, 3), np.uint8), iterations=1)
+        no_lines = cv2.subtract(binary, line_mask)
+
+        # 4. Merge closely spaced connector pins/outlines into a single solid region
+        merge_x = max(12, int(dpi * 0.11))  # ~33 px at 300 DPI
+        merge_y = max(8, int(dpi * 0.07))   # ~21 px at 300 DPI
+        merge_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (merge_x, merge_y))
+        merged = cv2.dilate(no_lines, merge_kernel, iterations=1)
+
+        # 5. Find and filter candidate graphic bounding boxes
+        contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boxes = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+
+            # Skip tiny noise/speckles
+            if w < min_w or h < min_h:
                 continue
-            filtered_drawings.append(d)
 
-        if not filtered_drawings:
-            return 0
-
-        # Group nearby vector paths into logical graphic bounding boxes
-        clusters = page.cluster_drawings(
-            drawings=filtered_drawings,
-            x_tolerance=6,
-            y_tolerance=6,
-        )
-
-        vec_count = 0
-        for cluster_rect in clusters:
-            # Skip tiny speckles or oversized accidental page clusters
-            if cluster_rect.width < min_pt or cluster_rect.height < min_pt:
-                continue
-            if cluster_rect.width > page_w * 0.85 and cluster_rect.height > page_h * 0.85:
-                continue
-            if self._is_overlapping_any(cluster_rect, existing_raster_rects):
+            # Skip accidental full-page frames
+            if w > w_img * 0.90 and h > h_img * 0.90:
                 continue
 
-            # Add slight padding around the cropped graphic
-            padded = fitz.Rect(
-                max(0, cluster_rect.x0 - 3),
-                max(0, cluster_rect.y0 - 3),
-                min(page_w, cluster_rect.x1 + 3),
-                min(page_h, cluster_rect.y1 + 3),
-            )
+            # Skip small square measurement symbols (like Ω) if enabled
+            if skip_omega:
+                aspect = w / float(h)
+                if 0.65 <= aspect <= 1.45 and w < int(dpi * 0.65) and h < int(dpi * 0.65):
+                    continue
 
-            pix = page.get_pixmap(clip=padded, dpi=dpi, alpha=False)
+            # Verify the region actually contains meaningful graphic ink (not blank noise)
+            ink_pixels = cv2.countNonZero(no_lines[y : y + h, x : x + w])
+            if ink_pixels < 150:
+                continue
+
+            boxes.append((x, y, w, h))
+
+        # Sort top-to-bottom, then left-to-right
+        boxes.sort(key=lambda b: (b[1] // 40, b[0]))
+
+        # 6. Crop each complete graphic from the UNTOUCHED 300 DPI render
+        saved_count = 0
+        pad = max(6, int(dpi * 0.04))  # ~12 px clean margin
+
+        for x, y, w, h in boxes:
+            x0 = max(0, x - pad)
+            y0 = max(0, y - pad)
+            x1 = min(w_img, x + w + pad)
+            y1 = min(h_img, y + h + pad)
+
+            crop = img_bgr[y0:y1, x0:x1]
             os.makedirs(pdf_out_dir, exist_ok=True)
-            vec_count += 1
-            img_filename = f"Page_{page_num + 1:03d}_Vec_{vec_count:02d}.png"
-            pix.save(os.path.join(pdf_out_dir, img_filename))
-            pix = None
+            saved_count += 1
+            img_filename = f"{base_name}_P{page_num + 1:03d}_{saved_count:02d}.png"
+            cv2.imwrite(os.path.join(pdf_out_dir, img_filename), crop)
 
-        return vec_count
+        return saved_count
 
     def process_pdfs(self, folder):
         pdf_files = sorted([f for f in os.listdir(folder) if f.lower().endswith(".pdf")])
@@ -168,86 +202,38 @@ class PDFGraphicsExtractorApp:
         output_root = os.path.join(folder, "Extracted_Images")
         os.makedirs(output_root, exist_ok=True)
 
-        min_px = self.min_size.get()
-        dpi = self.vector_dpi.get()
-        dedup = self.skip_duplicates.get()
-        use_vector = self.enable_vector.get()
+        dpi = self.render_dpi.get()
+        min_w = self.min_width.get()
+        min_h = self.min_height.get()
+        skip_omega = self.skip_omega.get()
 
         csv_rows = []
-        grand_raster = 0
-        grand_vector = 0
+        grand_total = 0
 
-        self.log(f"Found {len(pdf_files)} PDF(s). Starting extraction...\n")
+        self.log(f"Found {len(pdf_files)} PDF(s). Starting extraction at {dpi} DPI...\n")
 
         for pdf_name in pdf_files:
             pdf_path = os.path.join(folder, pdf_name)
             base_name = os.path.splitext(pdf_name)[0]
             pdf_out_dir = os.path.join(output_root, base_name)
 
-            raster_count = 0
-            vector_count = 0
+            pdf_graphic_count = 0
             total_pages = 0
             status = "Success"
 
             try:
                 doc = fitz.open(pdf_path)
                 total_pages = len(doc)
-                seen_xrefs = set()
 
                 for page_num in range(total_pages):
                     page = doc[page_num]
-                    page_raster_rects = []
-
-                    # --- METHOD 1: Embedded Raster Images ---
-                    images = page.get_images(full=True)
-                    for img_idx, img_info in enumerate(images, start=1):
-                        xref = img_info[0]
-                        smask = img_info[1]
-
-                        # Track bounding boxes on page to avoid vector overlap
-                        for r in page.get_image_rects(xref):
-                            page_raster_rects.append(r)
-
-                        if dedup and xref in seen_xrefs:
-                            continue
-                        seen_xrefs.add(xref)
-
-                        pix = fitz.Pixmap(doc, xref)
-                        if pix.width < min_px or pix.height < min_px:
-                            pix = None
-                            continue
-
-                        # Handle transparency masks (SMask) cleanly
-                        if smask > 0:
-                            mask_pix = fitz.Pixmap(doc, smask)
-                            if pix.n - pix.alpha > 3:
-                                pix = fitz.Pixmap(fitz.csRGB, pix)
-                            pix = fitz.Pixmap(pix, mask_pix)
-                            mask_pix = None
-                        elif pix.n - pix.alpha > 3:
-                            pix = fitz.Pixmap(fitz.csRGB, pix)
-
-                        os.makedirs(pdf_out_dir, exist_ok=True)
-                        img_filename = f"Page_{page_num + 1:03d}_Raster_{img_idx:02d}.png"
-                        pix.save(os.path.join(pdf_out_dir, img_filename))
-                        pix = None
-                        raster_count += 1
-
-                    # --- METHOD 2: Vector Graphics Fallback ---
-                    if use_vector:
-                        vector_count += self.extract_vector_regions(
-                            page, min_px, dpi, page_raster_rects, pdf_out_dir, page_num
-                        )
+                    pdf_graphic_count += self.extract_page_graphics(
+                        page, dpi, min_w, min_h, skip_omega, pdf_out_dir, base_name, page_num
+                    )
 
                 doc.close()
-                total_pdf_graphics = raster_count + vector_count
-                grand_raster += raster_count
-                grand_vector += vector_count
-
-                self.log(
-                    f"[OK] {pdf_name} -> Total: {total_pdf_graphics} "
-                    f"(Raster: {raster_count}, Vector: {vector_count})"
-                )
+                grand_total += pdf_graphic_count
+                self.log(f"[OK] {pdf_name} -> {pdf_graphic_count} complete graphic(s) exported")
 
             except Exception as e:
                 status = f"Error: {e}"
@@ -256,9 +242,7 @@ class PDFGraphicsExtractorApp:
             csv_rows.append([
                 pdf_name,
                 total_pages,
-                raster_count,
-                vector_count,
-                raster_count + vector_count,
+                pdf_graphic_count,
                 status,
             ])
 
@@ -270,8 +254,6 @@ class PDFGraphicsExtractorApp:
                 writer.writerow([
                     "PDF File Name",
                     "Total Pages",
-                    "Raster Images",
-                    "Vector Graphics",
                     "Total Graphics Exported",
                     "Status",
                 ])
@@ -279,29 +261,24 @@ class PDFGraphicsExtractorApp:
                 writer.writerow([
                     "TOTAL",
                     sum(r[1] for r in csv_rows),
-                    grand_raster,
-                    grand_vector,
-                    grand_raster + grand_vector,
+                    grand_total,
                     "Completed",
                 ])
             self.log(f"\nCSV Report saved: {csv_path}")
         except Exception as e:
             self.log(f"\n[ERROR] Could not write CSV report: {e}")
 
-        total_all = grand_raster + grand_vector
-        self.log(f"Done! Total graphics exported: {total_all} (Raster: {grand_raster}, Vector: {grand_vector})")
+        self.log(f"Done! Total complete graphics exported: {grand_total}")
         self.btn_run.configure(state="normal")
         messagebox.showinfo(
             "Complete",
             f"Extraction finished!\n\n"
-            f"Raster Images: {grand_raster}\n"
-            f"Vector Graphics: {grand_vector}\n"
-            f"Total Exported: {total_all}\n\n"
+            f"Total Complete Graphics Exported: {grand_total}\n"
             f"CSV Report saved inside Extracted_Images.",
         )
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = PDFGraphicsExtractorApp(root)
+    app = PDFConnectorExtractorApp(root)
     root.mainloop()
